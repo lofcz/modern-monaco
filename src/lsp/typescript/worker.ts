@@ -84,6 +84,8 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
   #redirectedImports: [modelUrl: string, node: ts.Node, url: string][] = [];
   #unknownImports = new Set<string>();
   #badImports = new Set<string>();
+  /** How many requests a busy server has refused: a wait for type resolution paces itself by it. */
+  #refusals = 0;
   #openPromises = new Map<string, Promise<void>>();
   #fetchPromises = new Map<string, Promise<void>>();
   #httpDocumentCache = new Map<string, TextDocument>();
@@ -282,7 +284,12 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
       }
       const pending = [...this.#fetchPromises.values(), ...this.#openPromises.values(), ...this.#pkgProbes.values()];
       if (pending.length === 0) return;
+      const refusals = this.#refusals;
       await Promise.allSettled(pending);
+      // What a busy server refused is asked for again by the next pass, a little later each time.
+      if (this.#refusals !== refusals) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(2_000, 100 * 2 ** pass)));
+      }
     }
     throw new Error("Type resolution did not converge; inspect the package declarations.");
   }
@@ -551,7 +558,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
           const isJsxRuntimeUrl = this.#compilerOptions.jsxImportSource === moduleHref + "/jsx-runtime";
           const autoFetch = importMapResolved || isJsxRuntimeUrl || isHttpUrl(containingFile) || isWellKnownCDNURL(moduleUrl);
           // if `autoFetch` is true, fetch the module from the network automatically, otherwise query the cache.
-          const promise = autoFetch ? cache.fetch(moduleUrl) : cache.query(moduleUrl);
+          const promise = autoFetch ? this.#fetch(moduleUrl) : cache.query(moduleUrl);
           this.#fetchPromises.set(
             moduleHref,
             promise.then(async (res) => {
@@ -577,7 +584,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
               if (dts) {
                 res.body?.cancel?.();
                 const dtsUrl = new URL(dts, res.url || moduleHref);
-                const dtsRes = await cache.fetch(dtsUrl);
+                const dtsRes = await this.#fetch(dtsUrl);
                 if (dtsRes.ok) {
                   const dtsText = await dtsRes.text();
                   // Prefer the request URL when Response.url is empty (some
@@ -605,11 +612,11 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
                   if (subPath) {
                     metaUrl.pathname += "/" + subPath;
                   }
-                  const metaRes = await cache.fetch(metaUrl);
+                  const metaRes = await this.#fetch(metaUrl);
                   if (metaRes.ok) {
                     const { dts } = await metaRes.json();
                     if (dts) {
-                      const dtsRes = await cache.fetch(new URL(dts, metaUrl));
+                      const dtsRes = await this.#fetch(new URL(dts, metaUrl));
                       if (dtsRes.ok) {
                         const dtsText = await dtsRes.text();
                         this.#typesMappings.set(moduleHref, dtsRes.url);
@@ -640,6 +647,9 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
               }
             }).catch((err) => {
               console.error(`Failed to fetch module: ${moduleHref}`, err);
+              // A containing file that itself came over HTTP has no model to roll back: its
+              // imports are resolved again, and this module asked for again, when this changes.
+              this.#httpLibsVersion++;
             }).finally(() => {
               this.#rollbackVersion(containingFile);
               this.#fetchPromises.delete(moduleHref);
@@ -1103,9 +1113,24 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
 
   // #region public methods used by the host
 
+  /**
+   * Fetches a module or a declaration. A busy server's answer (see isBusy) is thrown, as a
+   * request that failed is: its caller then leaves the module unresolved and asks again,
+   * instead of remembering a module as missing that is only late.
+   */
+  async #fetch(url: string | URL): Promise<Response> {
+    const res = await cache.fetch(url);
+    if (!res.ok && isBusy(res)) {
+      res.body?.cancel();
+      this.#refusals++;
+      throw new Error(`${res.status} ${res.statusText}`.trim());
+    }
+    return res;
+  }
+
   async fetchHttpModule(specifier: string, containingFile: string): Promise<void> {
     if (this.#unknownImports.has(specifier)) {
-      const res = await cache.fetch(specifier);
+      const res = await this.#fetch(specifier);
       res.body?.cancel();
       this.#unknownImports.delete(specifier);
       if (!res.ok) {
@@ -1788,7 +1813,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
     const root = new URL(`/${name}@${version}/`, moduleUrl);
     let pkg: Record<string, unknown>;
     try {
-      const response = await cache.fetch(new URL("package.json?raw", root));
+      const response = await this.#fetch(new URL("package.json?raw", root));
       if (!response.ok) {
         response.body?.cancel();
         return false;
@@ -1801,7 +1826,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
     const tryPackage = async (base: URL, metadata: Record<string, unknown>): Promise<boolean> => {
       const candidates = this.#nodeTypesCandidates(base.href.replace(/\/$/, ""), subpath, JSON.stringify(metadata));
       for (const candidate of new Set(candidates)) {
-        const response = await cache.fetch(candidate);
+        const response = await this.#fetch(candidate);
         if (!response.ok) {
           response.body?.cancel();
           continue;
@@ -1824,7 +1849,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
     const range = release[1] === "0" ? `${release[1]}.${release[2]}` : release[1];
     const typesRoot = new URL(`/${atTypesPackageName(name)}@${range}/`, moduleUrl);
     try {
-      const response = await cache.fetch(new URL("package.json?raw", typesRoot));
+      const response = await this.#fetch(new URL("package.json?raw", typesRoot));
       if (!response.ok) {
         response.body?.cancel();
         return false;
@@ -1852,7 +1877,7 @@ export class TypeScriptWorker extends WorkerBase<Host> implements ts.LanguageSer
       }
       this.#fetchPromises.set(
         refUrl,
-        cache.fetch(refUrl).then(async (res) => {
+        this.#fetch(refUrl).then(async (res) => {
           if (res.ok) {
             this.#addHttpLib(refUrl, await res.text());
           } else {
@@ -2153,6 +2178,16 @@ function splitNodeSpecifier(specifier: string): { pkgRoot: string; pkgName: stri
  * DefinitelyTyped package name for a runtime package.
  * `react` → `@types/react`, `@babel/core` → `@types/babel__core`.
  */
+/**
+ * Whether a failed response says only that the server could not answer now: a timeout, a rate
+ * limit, a server or gateway error. It says nothing about the module. Remembered as missing,
+ * the module would be reported ("has no exported member", "cannot find module") for a package
+ * whose declarations are in order, for as long as the worker lives.
+ */
+function isBusy(res: Response): boolean {
+  return res.status === 408 || res.status === 425 || res.status === 429 || res.status >= 500;
+}
+
 function atTypesPackageName(pkgName: string): string {
   if (pkgName.startsWith("@types/")) return pkgName;
   if (pkgName.startsWith("@")) {

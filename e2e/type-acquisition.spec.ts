@@ -203,3 +203,43 @@ for (const external of [false, true]) {
   if(!external)expect(seen.some(path=>path.startsWith('/@types/'))).toBe(false);
  });
 }
+
+test("asks a busy CDN again instead of taking a declaration for missing", async ({ context, page }) => {
+  const declarations: Record<string, string> = {
+    "/type-acquisition/store/index.d.ts": 'export * from "./react";',
+    "/type-acquisition/store/react.d.ts": 'import type { StoreApi } from "store-core"; export declare const useStore: StoreApi<{count: number}>;',
+    "/type-acquisition/core": "export {};",
+    "/type-acquisition/core/index.d.ts": 'export { StoreApi } from "./vanilla/";',
+    "/type-acquisition/core/vanilla/index.d.ts": "export interface StoreApi<T> { getState(): T; }",
+  };
+  // The CDN answers 503 the first time each declaration is asked for, as a busy or rate-limiting one does.
+  const refused = new Set<string>();
+  await context.route("**/type-acquisition/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const body = declarations[pathname];
+    if (body === undefined) return route.fulfill({ status: 404, body: "Not found" });
+    if (pathname.endsWith(".d.ts") && !refused.has(pathname)) {
+      refused.add(pathname);
+      return route.fulfill({ status: 503, body: "Service unavailable" });
+    }
+    return route.fulfill({
+      body,
+      headers: {
+        "content-type": pathname.endsWith(".d.ts") ? "application/typescript" : "application/javascript",
+        ...(pathname === "/type-acquisition/core" ? { "x-typescript-types": "/type-acquisition/core/index.d.ts" } : {}),
+      },
+    });
+  });
+  await page.goto("/e2e-type-acquisition.html");
+  await page.waitForFunction(() => (window as any).__e2e);
+  await page.evaluate(() => (window as any).__e2e.settle());
+  // Only the deliberate mismatch: no 2305 or 2307 for a package whose declarations are in order.
+  expect(await page.evaluate(() => {
+    const { monaco } = (window as any).__e2e;
+    return monaco.editor.getModelMarkers({}).map((marker: any) => ({
+      file: marker.resource.path, code: String(marker.code?.value ?? marker.code),
+    }));
+  })).toEqual([{ file: "/main.ts", code: "2322" }]);
+  // Every declaration was refused once and asked for again.
+  expect([...refused].sort()).toEqual(Object.keys(declarations).filter((path) => path.endsWith(".d.ts")).sort());
+});
